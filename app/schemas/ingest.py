@@ -1,6 +1,7 @@
 """Schemas for the document ingestion API."""
 
 import json
+import uuid
 from typing import Annotated
 
 from pydantic import (
@@ -11,6 +12,8 @@ from pydantic import (
     field_validator,
 )
 
+from app.core.config import VALID_CHUNKING_STRATEGIES
+
 
 class ChunkingConfiguration(BaseModel):
     """Optional chunking settings applied when the document is split."""
@@ -19,16 +22,21 @@ class ChunkingConfiguration(BaseModel):
 
     chunking_strategy: str | None = Field(
         default=None,
-        description="Name of the chunking strategy to use.",
+        description=(
+            "Name of the chunking strategy to use: semantic, recursive, or "
+            "fixed."
+        ),
     )
     chunk_overlap: int | None = Field(
         default=None,
         ge=0,
+        le=256,
         description="Number of characters that overlap between adjacent chunks.",
     )
     chunk_size: int | None = Field(
         default=None,
-        gt=0,
+        ge=0,
+        le=4096,
         description="Size of each chunk.",
     )
     recursive_chunking_delimiters: list[str] | None = Field(
@@ -36,13 +44,24 @@ class ChunkingConfiguration(BaseModel):
         description="Delimiter list used for recursive chunking.",
     )
 
+    @field_validator("chunking_strategy")
+    @classmethod
+    def _validate_chunking_strategy(cls, value: str | None) -> str | None:
+        """Reject strategy names that are not configured as valid."""
+        if value is not None and value not in VALID_CHUNKING_STRATEGIES:
+            valid = ", ".join(sorted(VALID_CHUNKING_STRATEGIES))
+            raise ValueError(f"chunking_strategy must be one of: {valid}.")
+        return value
+
 
 class IngestMetadata(BaseModel):
     """Non-file fields of an ingestion request.
 
-    Sent as regular multipart form fields alongside the uploaded file;
-    FastAPI collects them into this model.
+    Sent as regular multipart form fields alongside the uploaded file and
+    validated explicitly by the controller.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     index: Annotated[
         str,
@@ -61,10 +80,6 @@ class IngestMetadata(BaseModel):
     chunking_configuration: ChunkingConfiguration | None = Field(
         default=None,
         description="Optional JSON-encoded chunking configuration.",
-    )
-    embedding_model: str | None = Field(
-        default=None,
-        description="Optional name of the embedding model to use.",
     )
 
     @field_validator("chunking_configuration", mode="before")
@@ -91,27 +106,17 @@ class IngestMetadata(BaseModel):
                 "chunking_configuration must be a valid JSON object"
             ) from exc
 
-    @field_validator("embedding_model", mode="before")
-    @classmethod
-    def _validate_embedding_model(cls, value: object) -> object:
-        """Trim the optional embedding model name and reject blank values.
-
-        Raises:
-            ValueError: If the provided value is empty or whitespace only.
-        """
-        if not isinstance(value, str):
-            return value
-
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("embedding_model must not be empty when provided")
-        return stripped
-
 
 class IngestResponse(BaseModel):
     """Response returned when a document passes ingest validation."""
 
     message: str = Field(description="Human-readable ingestion status message.")
+    document_id: uuid.UUID = Field(
+        description="ID of the persisted document queued for processing.",
+    )
+    status: str = Field(
+        description="Current document status; queued when the job is accepted.",
+    )
     filename: str = Field(description="Filename of the accepted document.")
     index: str = Field(description="Index the document was accepted for.")
     size_in_bytes: int = Field(description="Size of the uploaded file in bytes.")

@@ -15,6 +15,7 @@ from app.core.exceptions import (
 )
 from app.models.index import Index
 from app.schemas.index import IndexCreateRequest
+from app.services import storage_service
 
 INDEX_NAME_PATTERN = re.compile(r"^[a-z0-9_-]+$")
 MAX_INDEX_NAME_LENGTH = 64
@@ -128,7 +129,8 @@ async def delete_index(
     user_id: int,
     index_name: str | None,
 ) -> None:
-    """Delete one of the user's indexes or raise if it does not exist."""
+    """Delete one of the user's indexes and its stored S3 objects."""
     index = await get_index(db, user_id=user_id, index_name=index_name)
+    await storage_service.delete_index_objects(user_id=user_id, index=index.name)
     await db.delete(index)
     await db.commit()

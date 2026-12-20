@@ -11,6 +11,8 @@ from app.core.exceptions import (
     IndexNotFoundError,
     InvalidEmbeddingConfigurationError,
     InvalidIndexNameError,
+    StorageConfigurationError,
+    StorageDeleteError,
 )
 from app.db.session import get_db
 from app.models.index import Index
@@ -113,6 +115,16 @@ async def delete_index(
     except IndexNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except StorageConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except StorageDeleteError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from exc
     except Exception as exc:

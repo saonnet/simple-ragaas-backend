@@ -86,14 +86,14 @@ controllers → services → models / schemas / db / core
 
 ### Context
 
-The ingest flow requires files to be at most 10 MB. Checking only after the
+The ingest flow requires files to be at most 5 MB. Checking only after the
 upload has been read is too late: multipart parsing buffers the entire request
 body (in memory and then a spooled temporary file) before the endpoint handler
 runs, so an attacker or misbehaving client can force the service to accept and
-buffer far more than 10 MB before rejection. At the same time, the raw HTTP
+buffer far more than 5 MB before rejection. At the same time, the raw HTTP
 request body is larger than the file itself because it includes multipart
 boundaries, part headers, and the metadata form fields, so applying the exact
-10 MB limit to the whole body would reject valid files near the limit.
+5 MB limit to the whole body would reject valid files near the limit.
 
 ### Decision
 
@@ -101,7 +101,7 @@ Enforce the size limit in two steps with two different caps:
 
 1. **Transport-level cap on the ingest router** — `APIRouter` is configured
    with `max_body_size=MAX_REQUEST_SIZE`, where
-   `MAX_REQUEST_SIZE = MAX_FILE_SIZE + 1 MB` (`MAX_FILE_SIZE` = 10 MB). This
+   `MAX_REQUEST_SIZE = MAX_FILE_SIZE + 1 MB` (`MAX_FILE_SIZE` = 5 MB). This
    wraps the route in a body-limit middleware and rejects oversized requests
    with `413` before the multipart body is parsed and buffered.
 2. **Exact file-size check in the service** — the controller reads at most
@@ -118,9 +118,9 @@ the number of multipart parts.
 1. **Post-read check only (original implementation).** Rejected because the
    full request body is already buffered by the multipart parser before the
    check runs; it protects the business rule but not memory/disk resources.
-2. **Transport cap only, set to 10 MB.** Rejected because multipart overhead
+2. **Transport cap only, set to 5 MB.** Rejected because multipart overhead
    (boundaries, headers, metadata fields) would cause valid files at or near
-   10 MB to be rejected, and the cap would not distinguish the file size from
+   5 MB to be rejected, and the cap would not distinguish the file size from
    metadata size.
 3. **Single combined cap on the whole body.** Rejected because the product rule
    is about the file, not the request; a file limit and a request overhead
@@ -135,7 +135,7 @@ the number of multipart parts.
 - Oversized requests are rejected at the transport layer without buffering the
   full body, while files within the limit are accepted even with multipart
   overhead.
-- The 10 MB rule lives in `ingest_service` as the single source of truth;
+- The 5 MB rule lives in `ingest_service` as the single source of truth;
   `MAX_REQUEST_SIZE` is derived from it so the two limits cannot drift.
 - Responses for oversized requests can differ by layer: the middleware returns
   a plain `413 Content Too Large`, while the service check returns a JSON
@@ -350,7 +350,7 @@ system cannot answer safely:
 - The dimension is part of the storage type (`vector(N)`). Changing it is a
   DDL change plus a full rewrite of the chunk table, not a metadata update.
 - `index_name` is part of the S3 object key
-  (`raw/{user_id}/{index_name}/...`). Renaming an index would orphan or
+  (`user_content/{user_id}/{index_name}/...`). Renaming an index would orphan or
   misattribute every stored object unless storage keys move to the stable
   `indexes.id`.
 - Index configuration is a reproducibility contract: clients, retrieval, and
@@ -397,3 +397,210 @@ its embedding model and dimensions and those values never change.
 - Renaming and any future reindex-in-place workflow remain possible later,
   provided storage keys reference `indexes.id` and re-embedding is handled as
   a tracked background job rather than a synchronous request.
+
+---
+
+## ADR-007: Increment `indexes.document_count` after successful document ingestion
+
+- **Date:** 2026-12-20
+- **Status:** Accepted
+
+### Context
+
+`indexes.document_count` serves two purposes: it is returned by `GET /index`,
+and it enforces the per-index document cap (`MAX_DOCUMENTS_PER_INDEX`,
+configurable, default 20). An earlier implementation reserved a slot by
+incrementing `document_count` *before* uploading the file to S3 and decremented
+it if the upload failed.
+
+Reserving a slot up front makes failure paths responsible for compensating the
+count. If the process crashes or the compensating update fails after the
+increment, the count drifts upward and permanently consumes capacity even
+though no document exists. It also exposes a count for an upload that has not
+succeeded yet.
+
+At the same time, the limit must still hold under concurrent requests, and an
+uploaded S3 object must not be left behind when persistence fails or when a
+concurrent request consumes the last slot.
+
+### Decision
+
+Increment `document_count` only **after** the file upload succeeds and the
+document row is persisted, and do the insert and increment in one transaction:
+
+1. Validate the index ownership, file, chunking configuration, and request
+   metadata.
+2. Pre-check the limit and duplicate content for fast rejection before
+   uploading.
+3. Upload the file to S3.
+4. In a single database transaction:
+   - atomically increment `document_count` with a conditional update
+     (`WHERE document_count < MAX_DOCUMENTS_PER_INDEX RETURNING ...`);
+   - insert the `documents` row with `status = "queued"` and its metadata
+     (`filename`, `content_type`, `size_bytes`, `s3_uri`, `sha256`);
+   - commit both together.
+5. If the transaction fails (limit race, duplicate race, or database error),
+   roll back so neither the row nor the count change persists, and delete the
+   just-uploaded S3 object on a best-effort basis. Duplicate-content failures
+   do not delete the object because the key is shared with the existing
+   document.
+
+"Successful ingestion" here means the document was uploaded and accepted into
+the queue. Full text extraction, chunking, and embedding are handled by a
+future worker; if the count should later mean only fully indexed documents, the
+cap must be enforced against document rows in non-failed states instead.
+
+### Alternatives considered
+
+1. **Reserve a slot before upload and release it on failure (previous
+   implementation).** Rejected: it mutates the count for work that has not
+   succeeded, requires compensating updates on every failure path, and can
+   drift permanently if the process dies between reserve and release.
+2. **Increment after upload in a separate transaction from the document
+   insert.** Rejected: a crash between the two commits can leave a count
+   without a document or a document without a count.
+3. **Increment only when the worker marks the document `indexed`.** Deferred:
+   it makes queued documents invisible to the cap, so a client could queue more
+   than the limit; the cap would have to count document rows rather than rely
+   on `document_count`. Worth revisiting once the worker pipeline exists.
+4. **Check the count with a `SELECT` and increment later.** Rejected: two
+   concurrent requests can both observe a free slot and exceed the cap. The
+   conditional `UPDATE` makes the check and increment atomic.
+
+### Consequences
+
+- Failed validation, duplicate content, and failed S3 uploads never change
+  `document_count`; there is no reservation or compensation on those paths.
+- The document row and count stay consistent because they commit or roll back
+  together.
+- The per-index cap holds under concurrency without relying on application
+  locks.
+- Cleanup of an uploaded object after a post-upload failure is best-effort; a
+  crash between S3 upload and the database commit can still leave an orphaned
+  object, which object-lifecycle rules or a reconciliation job can clean up.
+- Duplicate content within an index is rejected (`409`) via
+  `unique(index_id, sha256)` without changing the count.
+- If documents are later deleted or marked failed, explicit count-maintenance
+  logic will be needed.
+
+---
+
+## ADR-008: Use `pypdf` for PDF text extraction instead of PyMuPDF
+
+- **Date:** 2026-12-20
+- **Status:** Accepted
+
+### Context
+
+The ingestion worker extracts text page-by-page from uploaded PDFs so chunks can
+later carry page numbers for citations. Ingested files are capped at 5 MB and
+processed asynchronously, so extraction does not need to be the fastest
+possible implementation, but it must be reliable, deployable without system
+dependencies, and safe to ship in a hosted service.
+
+The main candidates were `pypdf`, PyMuPDF (`fitz`), and `pdfplumber`.
+The deciding constraint was **licensing**: the service may be hosted or offered
+commercially, so a permissively licensed library is strongly preferred over a
+copyleft dependency.
+
+### Decision
+
+Use **`pypdf`** for PDF text extraction, primarily because it is
+**BSD-3-Clause licensed** and therefore safe for hosted/commercial use without
+copyleft obligations. It also happens to be pure Python with no native
+dependencies and provides the page-by-page API we need:
+
+- Open the PDF with `PdfReader(BytesIO(content))`.
+- Reject encrypted PDFs unless the empty password decrypts them.
+- Extract each page with `page.extract_text()`, normalize the text, and keep
+  1-based page numbers.
+- Enforce caps (`MAX_PDF_PAGES`, `MAX_EXTRACTED_CHARS`) and run extraction in a
+  worker thread from the async worker.
+
+### Alternatives considered
+
+1. **PyMuPDF (`fitz`).** Rejected primarily because of **licensing**:
+   PyMuPDF is AGPL-3.0 or requires a paid commercial license from Artifex.
+   Since this project is a network service that may be hosted or offered
+   commercially, AGPL adds copyleft obligations we do not want to take on at
+   this stage. Native binaries and deployment surface are secondary downsides.
+   PyMuPDF is faster and has stronger layout handling, but that advantage does
+   not justify the licensing tradeoff for 5 MB files processed asynchronously.
+2. **`pdfplumber`.** Deferred. It has better layout and table extraction than
+   `pypdf`, but it is heavier (built on `pdfminer.six`) and slower. For basic
+   page-level text extraction, `pypdf` is sufficient; we can revisit if layout
+   fidelity becomes a quality issue.
+3. **`pypdf`.** Chosen: pure Python with no native/system dependencies, BSD-3
+   licensed, simple to install and deploy in containers/CI, and provides the
+   page-by-page API needed for citation metadata.
+
+### Consequences
+
+- The project avoids AGPL/commercial licensing obligations from PyMuPDF; this
+  is the primary reason for the choice.
+- No native libraries or system packages are needed to extract PDFs.
+- Extraction is slower than PyMuPDF on large or complex PDFs, but this is
+  acceptable because extraction runs in the background, files are limited to
+  5 MB, and page/character caps bound the work.
+- Some complex PDF layouts or encodings may extract with less layout fidelity
+  than PyMuPDF would provide. The extraction logic is isolated in
+  `app/services/extraction_service.py`, so swapping the backend later is
+  contained if quality requirements change.
+- Scanned/image-only PDFs still produce no text and fail with a clear error;
+  OCR is out of scope.
+
+---
+
+## ADR-009: Do not OCR images inside PDFs in the initial extraction pipeline
+
+- **Date:** 2026-12-20
+- **Status:** Accepted
+
+### Context
+
+Uploaded PDFs can contain embedded text, raster images, or a mix of both.
+`pypdf` only extracts embedded text; it does not render PDF pages or perform
+OCR. Supporting image content would require an OCR backend and, for local OCR,
+a PDF renderer plus native system dependencies. It also adds per-page cost and
+latency, and requires decisions about caps, retries, and how to represent
+OCR-derived text.
+
+### Decision
+
+For the current extraction step, **images inside PDFs are not handled**:
+
+- Only embedded text is extracted, page by page.
+- Image-only pages produce empty text but remain in the page list with their
+  page number; chunking is expected to skip empty pages.
+- Mixed PDFs succeed using only their text pages; content inside images,
+  screenshots, or scanned figures is ignored.
+- Fully scanned/image-only PDFs fail with
+  `No extractable text found in PDF (possibly scanned; OCR is not supported)`
+  and, after the configured 3 attempts, are marked `failed`.
+
+The planned later extension is an OCR fallback for empty pages, likely using
+Amazon Textract because files are already stored in S3, with per-document OCR
+page caps and metadata such as `extraction_method: "ocr"`.
+
+### Alternatives considered
+
+1. **OCR every page with Amazon Textract now.** Deferred: adds per-page cost,
+   latency, and AWS setup before the core pipeline is complete; text PDFs do
+   not need it.
+2. **Local Tesseract plus a PDF page renderer.** Deferred: avoids API cost but
+   introduces native dependencies and renderer licensing/deployment review.
+3. **Use a multimodal/vision model.** Deferred: expensive and
+   non-deterministic; better suited to diagrams/screenshots later than as the
+   first OCR mechanism.
+4. **Extract embedded images without OCR.** Rejected: image bytes are not
+   useful for text retrieval/chunking.
+
+### Consequences
+
+- Scanned PDFs are not searchable and end in `failed`; clients get a clear
+  extraction error.
+- Mixed PDFs can be partially indexed, containing only text that `pypdf` can
+  extract; users may miss information that exists only in images.
+- The pipeline stays lightweight and dependency-free for now.
+- The extraction service is isolated so an OCR fallback can be added later
+  without changing the ingest API or queue contract.

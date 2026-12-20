@@ -45,6 +45,46 @@ class StorageUploadError(AppError):
     """Raised when uploading a file to cloud storage fails."""
 
 
+class StorageDeleteError(AppError):
+    """Raised when deleting objects from cloud storage fails."""
+
+
+class StorageDownloadError(AppError):
+    """Raised when downloading an object from cloud storage fails."""
+
+
+class DocumentExtractionError(AppError):
+    """Raised when extracting text from a document fails."""
+
+
+class DocumentChunkingError(AppError):
+    """Raised when splitting extracted text into chunks fails."""
+
+
+class EmbeddingConfigurationError(AppError):
+    """Raised when the embedding provider is not configured or unsupported."""
+
+
+class EmbeddingError(AppError):
+    """Raised when generating embeddings fails."""
+
+
+class QueueConfigurationError(AppError):
+    """Raised when SQS queue settings are missing or invalid."""
+
+
+class QueuePublishError(AppError):
+    """Raised when publishing an ingestion job to the queue fails."""
+
+
+class QueueReceiveError(AppError):
+    """Raised when receiving messages from the queue fails."""
+
+
+class QueueDeleteError(AppError):
+    """Raised when deleting an acknowledged queue message fails."""
+
+
 class InvalidIndexNameError(AppError):
     """Raised when an index name is missing or does not match the rules."""
 
@@ -59,3 +99,15 @@ class IndexAlreadyExistsError(AppError):
 
 class IndexNotFoundError(AppError):
     """Raised when a user has no index with the requested name."""
+
+
+class DocumentLimitExceededError(AppError):
+    """Raised when an index already holds the maximum number of documents."""
+
+
+class DocumentAlreadyExistsError(AppError):
+    """Raised when identical content already exists in the index."""
+
+
+class DocumentNotFoundError(AppError):
+    """Raised when a user has no document with the requested ID."""

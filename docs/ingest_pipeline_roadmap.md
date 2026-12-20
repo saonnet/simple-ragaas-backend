@@ -24,7 +24,7 @@ Implemented:
   - extension whitelist `.pdf`, `.md`, `.txt`,
   - `%PDF-` magic bytes for PDFs,
   - strict UTF-8 decoding for `.md`/`.txt`,
-  - file size ≤ 10 MB, with a transport-level `max_body_size` cap on the
+  - file size ≤ 5 MB, with a transport-level `max_body_size` cap on the
     router and multipart form limits.
 - `index` format validation (`^[a-z0-9_-]+$`, max 64 chars), chunking config
   schema, embedding model/dimension validation via Pydantic.
@@ -163,8 +163,9 @@ documents
   filename       text
   content_type   text
   size_bytes     bigint
-  gcs_uri        text
+  s3_uri        text
   sha256         bytea / text
+  chunking_configuration jsonb  -- resolved effective config (defaults applied)
   status         text   -- queued | processing | indexed | failed
   error_message  text
   attempts       int    default 0
@@ -199,9 +200,10 @@ Design notes worth saying out loud:
 - **Indexes:** HNSW on `embedding` (`vector_cosine_ops`); GIN on
   `content` if you add lexical/hybrid search; btree on
   `(index_id, status)` and `(document_id, chunk_index)`.
-- **The index row stores the chunking config and embedding model used**, so
-  processing is reproducible and retrieval embeds the query with the same
-  model.
+- **The document row stores the resolved `chunking_configuration`** (the
+  request value merged with defaults at ingest time) so processing is
+  reproducible even if application defaults change later. The index row stores
+  the embedding model used, so retrieval embeds the query with the same model.
 - **Tenant isolation** is via `user_id` / `index_id` on every table and every
   query. Optionally add Postgres RLS as defense-in-depth.
 - `chunks.metadata` (page/heading) is what makes citations possible later —
@@ -240,7 +242,7 @@ Design notes worth saying out loud:
      strip NULs/control chars.
    - If extracted text is empty: mark `failed` with a specific error (or route
      to OCR later).
-4. **Chunk** using the stored `chunking_config`:
+4. **Chunk** using the stored `chunking_configuration`:
    - strategies: recursive character splitting (delimiters, size, overlap),
      token-aware splitting;
    - attach `document_id`, `chunk_index`, page/heading metadata;

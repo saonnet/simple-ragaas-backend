@@ -10,34 +10,6 @@ Project doesn't have any UI component to it and is Rest API only. Users are free
 
 Flows of the project are explained below:
 
-# Ingest flow
-
-API Endpoint: /ingest
-API Method: POST
-
-Create an api which allows users to a file for ingestion. Right now, the endpoint should only accept the file and index name. Following checks should be made:
-
-1. File should only be pdf, md or txt.
-2. Do extension validation and magic byte validation for pdf file.
-3. Ensure that md and txt are in utf-8 only.
-4. Ensure that file size is less than 10MB.
-
-If file passes the checks, return 201 created, if not not return appropriate error code.
-
-## Request of ingest flow
-
-Request to /ingest should contain the uploaded file and the following data.
-
-1. index (str): Required. Name of the index to which the document should be uploaded. This name is unique per user. Index name can only have lowercase alphabets, numbers, underscores and hyphens.
-2. chunking_configuration (dict | None): Optional. JSON representing the chunking configuration to be used.
-   1. chunking_strategy (str | None): Optional. Name of the chunking strategy. Defaults to None.
-   2. chunk_overlap (int | None): Optional. Number of character overlap which should be there in chunks. Defaults to None.
-   3. chunk_size (int | None): Optional. Size of each chunk. Defaults to None.
-   4. recursive_chunking_delimiters (list[str] | None): Optional. Delimiter list to be used for recursive chunking. Defaults to None.
-3. embedding_model (str | None): Optional. Embedding model to use. Defaults to None.
-
----
-
 ## Index flow
 
 Documents are ingested in an index. Before, ingesting documents, user must create an index. Following endpoints are related to index operations.
@@ -78,6 +50,7 @@ Response:
 1. index_name
 2. embedding_model
 3. embedding_dimensions
+4. document_count
 
 HTTP Status: 200 OK if index name is found for a given user. 404 if index not found for a given user, 400 if there's any error in index name criteria(specified above) or if index name is missing. 500 if internal error is there and other http status codes appropriately.
 
@@ -88,3 +61,117 @@ HTTP Status: 200 OK if index name is found for a given user. 404 if index not fo
 Response:
 
 HTTP Status 204 NOT FOUND on successful delete, 404 if index not found for a given user, 400 if there's any error in index name criteria(specified above) or if index name is missing. 500 if internal error is there and other http status codes appropriately.
+
+Deletes associated files from s3.
+
+---
+
+## Ingest flow
+
+### POST /ingest
+
+Description: Endpoint to upload file and related metadata for ingestion.
+
+Request:
+
+1. index (str): Required. Name of the index to which the document should be uploaded.
+2. chunking_configuration (dict | None): Optional. JSON representing the chunking configuration to be used. Following fields are present.
+   1. chunking_strategy (str | None): Optional. Name of the chunking strategy.
+   2. chunk_overlap (int | None): Optional. Number of character overlap which should be there in chunks. 
+   3. chunk_size (int | None): Optional. Size of each chunk.
+   4. recursive_chunking_delimiters (list[str] | None): Optional. Delimiter list to be used for recursive chunking.
+
+Response:
+
+HTTP Status:
+
+201 - Ok created
+
+400 - Bad request when:
+- index name is missing, invalid, doesn't exist for the user, or belongs to another user
+- chunking_configuration is invalid JSON, contains unknown fields, or chunking_configuration.chunking_strategy / chunking_configuration.chunk_overlap / chunking_configuration.chunk_size is invalid
+- index already has the maximum allowed documents (MAX_DOCUMENTS_PER_INDEX, default 20)
+
+401 - Unauthorized when the bearer token is missing, invalid, or expired
+
+409 - Conflict when a document with identical content (same sha256) already exists in the index
+
+413 - Content Too Large when file size exceeds 5MB
+
+415 - Unsupported Media Type when file extension is not .pdf, .md, or .txt
+
+422 - Unprocessable Content when filename is blank, PDF magic bytes are invalid, or .md/.txt content is not valid UTF-8
+
+500 - Internal errors
+
+502 - Bad Gateway when uploading the file to S3 fails or enqueueing the ingestion job in SQS fails
+
+503 - Service Unavailable when S3 or SQS configuration is missing or invalid
+
+Body:
+
+1. message: Message indicating that file was accepted for processing.
+2. document_id: UUID of the persisted document queued for processing.
+3. status: Current document status (`queued` when the job is accepted).
+4. filename: Original file name,
+5. index: Index name
+6. size_in_bytes: size of file in bytes
+7. sha256: sha256 of the file
+8. s3_uri: Full s3 url of the file
+
+Logic:
+
+1. Request must be processed only if index name exists for a given user.
+2. Count of document_count for the index should be <= 20. An index can have atmost 20 files associated to it.
+2. Uploaded should only be pdf, md or txt. 
+3. File validations which must be done.
+- Extension validation -- accept only pdf, md or txt.
+- Magic byte validation for pdf.
+- md and txt must be in utf-8 only.
+- File size must be <= 5MB. Validation should be done at two levels -- transport level and explicity size check in code.
+4. Upload file to s3 using streaming multiplart upload with filename in this format user_content/{user_id}/{index}/{sha256}{extension}
+5. {extension} includes prefix dot to e.g. .pdf, .md etc.
+6. Persist the document row with status `queued`, increment index document_count, then enqueue the document_id in SQS only after the document row is committed.
+
+Chunking configuration logic:
+1. chunking_strategy : Valid chunking strategies are semantic, recursive and fixed. If user doesn't provides a chunking strategy then use fixed. Default chunking strategy(fixed) should be specified in config file and in .env file too(configurable). Valid chunking strategies should be specified as a set in config file only not in env.
+2. chunk_overlap: Character overlap between chunks. Default is 128. Min is 0, Max is 256. Default should be put in config.py and .env too.
+3. chunk_size: Size of chunks. Min is 0, Max is 4096. Default is 512.
+
+#### Document queue
+
+Document is now queued to SQS. Only document.id is sent to queue
+
+### GET /ingest/{document_id}
+
+Accepts document_id as path variable and returns current status of the document.
+User is only allowed to know status of documents associated with him.
+
+Response body is exactly similar to that of POST /ingest, with `message`
+indicating that the document status was retrieved and `status` reflecting the
+current document state (`queued`, `processing`, `indexed`, or `failed`).
+
+HTTP Status:
+
+200 OK - If document_id was found for the user.
+
+401 Unauthorized - When the bearer token is missing, invalid, or expired.
+
+404 Not Found - When the document does not exist or belongs to another user.
+
+422 Unprocessable Content - When document_id is not a valid UUID.
+
+500 Internal Server Error - For unexpected internal errors.
+
+Body:
+
+1. message: Message indicating that the document status was retrieved.
+2. document_id: UUID of the document.
+3. status: Current document status (`queued`, `processing`, `indexed`, or `failed`).
+4. filename: Original file name.
+5. index: Index name.
+6. size_in_bytes: Size of file in bytes.
+7. sha256: SHA-256 of the file.
+8. s3_uri: Full S3 URL of the file.
+
+---

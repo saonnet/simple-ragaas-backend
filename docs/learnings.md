@@ -81,7 +81,7 @@ validation in the Pydantic schema, and file validation in the service.
 
 **Transport / router level** (`app/controllers/ingest_controller.py`):
 
-- `max_body_size=MAX_REQUEST_SIZE` (10 MB file limit + 1 MB overhead = 11 MB)
+- `max_body_size=MAX_REQUEST_SIZE` (5 MB file limit + 1 MB overhead = 6 MB)
   rejects oversized request bodies before the handler runs → `413`.
 - `form_limits={"max_files": 1, "max_fields": 10}` caps the multipart form at
   one file and ten text fields → `400` when exceeded.
@@ -102,13 +102,13 @@ FastAPI/Pydantic before the handler runs, failures → `422`):
 | --- | --- | --- |
 | Filename | Stored filename must be non-empty after stripping | `InvalidRequestError` → 422 |
 | Extension | Lowercased suffix must be `.pdf`, `.md`, or `.txt` | `UnsupportedFileTypeError` → 415 |
-| Size | `len(content) > 10 * 1024 * 1024` (10 MB) | `FileTooLargeError` → 413 |
+| Size | `len(content) > 5 * 1024 * 1024` (5 MB) | `FileTooLargeError` → 413 |
 | PDF content | Must start with magic bytes `%PDF-` | `InvalidFileContentError` → 422 |
 | MD/TXT content | Must decode as strict UTF-8 | `InvalidFileContentError` → 422 |
 
 The controller reads at most `MAX_FILE_SIZE + 1` bytes
 (`await file.read(ingest_service.MAX_FILE_SIZE + 1)`), so the overflow check
-never requires buffering more than 10 MB + 1 byte in the handler. Checks run
+never requires buffering more than 5 MB + 1 byte in the handler. Checks run
 cheapest-first (filename → extension → size → content). The service raises
 domain exceptions and the controller maps them to HTTP status codes; all
 metadata/Pydantic failures use FastAPI's standard `422` validation error shape,
@@ -308,5 +308,62 @@ What are Amazon S3 and an AWS IAM user, and why did we create the IAM user?
 
 ---
 
+## PDFs with images and OCR
+
+### Question
+
+How are PDFs containing images handled during text extraction?
+
+### Answer
+
+Currently, images inside PDFs are **not processed**; only embedded text is
+extracted with `pypdf`:
+
+- **Text PDFs:** `page.extract_text()` extracts text per page.
+- **Mixed PDFs (text pages + image-only pages):** text pages extract normally;
+  image-only pages return `""`. They stay in the page list with their page
+  number but contribute no text, so chunking should skip empty pages. Images and
+  text inside screenshots/scans are ignored.
+- **Fully scanned/image-only PDFs:** all pages return empty text, so extraction
+  raises `No extractable text found in PDF (possibly scanned; OCR is not
+  supported)`. After the configured attempts (3), the document is marked
+  `failed` in the database.
+
+The planned approach for image-heavy PDFs is a two-stage pipeline:
+
+1. Try native text extraction first with `pypdf` (fast and free).
+2. If pages have no text (or very little text), fall back to OCR per empty page
+   while preserving page numbers and recording metadata such as
+   `extraction_method: "ocr"`.
+
+For OCR, **Amazon Textract** is the best fit on AWS because files are already
+in S3, Textract supports multi-page PDFs (via `StartDocumentTextDetection` for
+async jobs), and it needs no local renderer/native OCR dependencies. Costs are
+per page, so OCR should be capped per document and only run on empty pages.
+
+Alternatives:
+
+- **Local Tesseract + PDF renderer:** no per-page API cost, but needs system
+  packages/native dependencies and a way to render PDF pages to images
+  (`pypdf` alone cannot render pages), raising deployment and licensing review.
+- **Vision/multimodal model:** useful for diagrams/screenshots later, but more
+  expensive and non-deterministic; not a good first OCR solution.
+- **Defer OCR:** acceptable for an MVP; scanned PDFs fail clearly.
+
+If OCR is added, likely config would include `OCR_ENABLED`,
+`OCR_MAX_PAGES_PER_DOCUMENT`, and per-page/per-chunk `extraction_method` so
+clients know which text came from OCR.
+
+---
+
+## Chunking Methods
+
+### Question
+
+List various chunking methods
+
+### Answer
+
+https://medium.com/data-science-collective/the-ultimate-text-chunking-toolkit-15-methods-with-python-code-9ef9d8f6a898
 
 

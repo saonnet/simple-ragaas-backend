@@ -2,15 +2,17 @@
 
 from urllib.parse import quote
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Valid embedding models and the dimensions each model supports.
 # Example: {"model-v1": [256, 512, 1024], "model-v2": [512, 2048]}
 VALID_EMBEDDING_MODELS: dict[str, list[int]] = {
     "amazon.titan-embed-text-v2:0": [256, 512, 1024],
-    "cohere.embed-v4:0": [256, 512, 1024, 1536]
 }
+
+# Valid document chunking strategies.
+VALID_CHUNKING_STRATEGIES: set[str] = {"semantic", "recursive", "fixed"}
 
 
 class Settings(BaseSettings):
@@ -48,9 +50,27 @@ class Settings(BaseSettings):
     s3_multipart_chunksize: int = Field(default=8 * 1024 * 1024, gt=0)
     s3_max_concurrency: int = Field(default=4, gt=0)
 
+    # AWS SQS settings (ingestion job queue).
+    aws_sqs_queue_url: str = ""
+    aws_sqs_endpoint_url: str | None = None
+    aws_sqs_visibility_timeout_seconds: int = Field(default=300, gt=0)
+    aws_sqs_wait_time_seconds: int = Field(default=20, ge=0, le=20)
+    aws_sqs_max_messages: int = Field(default=1, ge=1, le=10)
+
     # Default embedding configuration used when /index omits values.
     default_embedding_model: str = "amazon.titan-embed-text-v2:0"
     default_embedding_dimensions: int = 1024
+
+    # Chunking defaults used when /ingest omits values.
+    default_chunking_strategy: str = "fixed"
+    default_chunk_overlap: int = Field(default=128, ge=0, le=256)
+    default_chunk_size: int = Field(default=512, ge=0, le=4096)
+
+    # Maximum number of documents an index can hold.
+    max_documents_per_index: int = Field(default=20, gt=0)
+
+    # Maximum number of processing attempts for a single document.
+    max_ingest_attempts: int = Field(default=3, gt=0)
 
     # Full SQLAlchemy async URL, e.g.
     # postgresql+asyncpg://user:password@host:5432/dbname?ssl=require
@@ -70,6 +90,17 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0)
     db_pool_timeout: float = Field(default=30.0, gt=0)
     db_pool_recycle: int = Field(default=1800, ge=0)
+
+    @field_validator("default_chunking_strategy")
+    @classmethod
+    def _validate_default_chunking_strategy(cls, value: str) -> str:
+        """Ensure the configured default strategy is one of the valid names."""
+        if value not in VALID_CHUNKING_STRATEGIES:
+            valid = ", ".join(sorted(VALID_CHUNKING_STRATEGIES))
+            raise ValueError(
+                f"default_chunking_strategy must be one of: {valid}."
+            )
+        return value
 
     @property
     def sqlalchemy_database_url(self) -> str:
