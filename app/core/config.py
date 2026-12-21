@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Valid embedding models and the dimensions each model supports.
 # Example: {"model-v1": [256, 512, 1024], "model-v2": [512, 2048]}
 VALID_EMBEDDING_MODELS: dict[str, list[int]] = {
-    "amazon.titan-embed-text-v2:0": [256, 512, 1024],
+    "text-embedding-3-small": [256, 512, 1024, 1536],
 }
 
 # Valid document chunking strategies.
@@ -57,9 +57,15 @@ class Settings(BaseSettings):
     aws_sqs_wait_time_seconds: int = Field(default=20, ge=0, le=20)
     aws_sqs_max_messages: int = Field(default=1, ge=1, le=10)
 
+    # OpenAI embedding settings.
+    openai_api_key: SecretStr | None = None
+    openai_base_url: str | None = None
+    openai_timeout_seconds: float = Field(default=30.0, gt=0)
+    openai_max_batch_size: int = Field(default=128, gt=0, le=2048)
+
     # Default embedding configuration used when /index omits values.
-    default_embedding_model: str = "amazon.titan-embed-text-v2:0"
-    default_embedding_dimensions: int = 1024
+    default_embedding_model: str = "text-embedding-3-small"
+    default_embedding_dimensions: int = 1536
 
     # Chunking defaults used when /ingest omits values.
     default_chunking_strategy: str = "fixed"

@@ -175,3 +175,164 @@ Body:
 8. s3_uri: Full S3 URL of the file.
 
 ---
+
+## Retrieval flow
+
+### POST /retrieve
+
+Description: Endpoint to retrieve the most relevant indexed chunks from one of the user's indexes using semantic (vector) search.
+
+Request (JSON body):
+
+1. index (str): Required. Name of the index to search. Must belong to the authenticated user.
+2. query (str): Required. Natural-language query text to embed and search. Whitespace is stripped and the value must be non-empty; maximum length is 8000 characters.
+3. top_k (int): Optional. Maximum number of chunks to return. Default is 5; minimum is 1 and maximum is 50.
+
+Example request:
+
+```json
+{
+  "index": "test_index_2",
+  "query": "a story about love and longing",
+  "top_k": 5
+}
+```
+
+Response:
+
+HTTP Status:
+
+200 - OK when the query was processed successfully. This includes an empty index, which returns an empty `results` list.
+
+400 - Bad request when the index name is missing/invalid according to the index name rules.
+
+401 - Unauthorized when the bearer token is missing, invalid, or expired.
+
+404 - Not Found when the index does not exist or belongs to another user.
+
+422 - Unprocessable Content when the request body is invalid, such as:
+- index is missing
+- query is missing, blank, or longer than 8000 characters
+- top_k is less than 1 or greater than 50
+- unknown fields are present
+
+500 - Internal Server Error for unexpected internal errors.
+
+502 - Bad Gateway when the embedding provider fails while embedding the query.
+
+503 - Service Unavailable when the index uses an unsupported embedding model/dimensions or the embedding provider is not configured.
+
+Body:
+
+1. index: Name of the searched index.
+2. query: Query text that was searched.
+3. results: List of matching chunks ordered by nearest distance first. Each result contains:
+   1. chunk_id: UUID of the chunk.
+   2. document_id: UUID of the document the chunk belongs to.
+   3. filename: Original filename of the document.
+   4. chunk_index: Index of the chunk within the document.
+   5. content: Chunk text.
+   6. metadata: Citation metadata stored with the chunk (`page_number`, `char_count`, `start_index`, `end_index`).
+   7. distance: Cosine distance from the query vector (`<=>`).
+   8. score: Similarity score calculated as `1 - distance`.
+
+Example response:
+
+```json
+{
+  "index": "test_index_2",
+  "query": "a story about love and longing",
+  "results": [
+    {
+      "chunk_id": "...",
+      "document_id": "...",
+      "filename": "oldlove.txt",
+      "chunk_index": 0,
+      "content": "...",
+      "metadata": {
+        "page_number": null,
+        "char_count": 640,
+        "start_index": 0,
+        "end_index": 640
+      },
+      "distance": 0.19,
+      "score": 0.81
+    }
+  ]
+}
+```
+
+Logic:
+
+1. Validate the request body:
+   - `index` is required and must be 1–64 characters.
+   - `query` is stripped of surrounding whitespace and must be non-empty and at most 8000 characters.
+   - `top_k` defaults to 5 and must be between 1 and 50.
+   - Unknown fields are rejected.
+2. Authenticate the request using the bearer token and resolve the current user.
+3. Resolve the index by name for the authenticated user:
+   - Validate the index name format (lowercase letters, digits, dashes, underscores).
+   - Query `indexes` with both `user_id` and `name` so an index owned by another user is treated as not found.
+   - Invalid index name returns 400; missing or other-user index returns 404.
+4. Validate the index's embedding configuration:
+   - Read `embedding_model` and `embedding_dimensions` from the index row. The index is the source of truth for embedding configuration.
+   - Confirm the model/dimensions pair is supported by the configured allowlist.
+   - If the index uses an unsupported configuration (for example a legacy Titan-based index), return 503.
+5. Embed the query text:
+   - Call the embedding provider with the same `embedding_model` and `embedding_dimensions` stored on the index.
+   - Embedding the query with the same model/dimensions used during ingestion ensures the query vector and stored chunk vectors are comparable.
+   - Validate that exactly one vector of the expected dimensions was returned.
+   - Provider failures return 502; configuration failures return 503.
+6. Search the `chunks` table with pgvector cosine distance:
+   - Build the distance expression using the validated index dimension:
+     ```sql
+     SELECT
+         chunks.id,
+         chunks.document_id,
+         documents.filename,
+         chunks.chunk_index,
+         chunks.content,
+         chunks.metadata,
+         CAST(chunks.embedding AS VECTOR(1536))
+             <=> CAST(:query_vector AS VECTOR(1536)) AS distance
+     FROM chunks
+     JOIN documents ON documents.id = chunks.document_id
+     WHERE chunks.index_id = :index_id
+       AND chunks.embedding_dimensions = 1536
+       AND documents.status = 'indexed'
+     ORDER BY distance
+     LIMIT :top_k;
+     ```
+   - The dimension is taken from the validated index row and never from client input.
+   - `<=>` computes cosine distance, where a smaller value means greater similarity.
+   - Filter by `index_id` so only chunks in the requested index are searched.
+   - Filter by `embedding_dimensions` and repeat the `VECTOR(N)` cast so the query can use the matching partial HNSW index (for example `chunks_embedding_1536_hnsw`).
+   - Filter by `documents.status = 'indexed'` defensively so only chunks from fully indexed documents are returned.
+   - Before running the query, set:
+     ```sql
+     SET LOCAL hnsw.iterative_scan = strict_order;
+     ```
+     The partial HNSW index is shared by all indexes with the same dimension, and the `index_id` filter is applied after HNSW candidate generation. Iterative scanning keeps searching until enough matching rows for the requested index are found, while `strict_order` preserves exact distance ordering.
+   - For small tables, Postgres may still choose an exact sequential scan; results remain correct.
+7. Convert each row into a result:
+   - `distance` is the cosine distance returned by pgvector.
+   - `score` is calculated as `1 - distance`.
+   - `metadata` is the chunk's stored citation metadata.
+8. Return 200 OK with the index name, original query, and results ordered nearest first. If the index has no indexed chunks, return 200 OK with `results: []`.
+
+End-to-end flow:
+
+```text
+POST /retrieve
+  -> validate request body
+  -> authenticate user
+  -> resolve owned index by name
+  -> validate index embedding model/dimensions
+  -> embed query with index model/dimensions
+  -> cosine-distance search over chunks for that index
+  -> join document filename and chunk metadata
+  -> calculate score = 1 - distance
+  -> return top_k results nearest first
+```
+
+---

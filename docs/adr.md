@@ -150,7 +150,7 @@ the number of multipart parts.
 ## ADR-004: Fixed embedding dimensions and storing chunk data with its embedding
 
 - **Date:** 2026-12-16
-- **Status:** Accepted
+- **Status:** Superseded by ADR-010
 
 ### Context
 
@@ -604,3 +604,166 @@ page caps and metadata such as `extraction_method: "ocr"`.
 - The pipeline stays lightweight and dependency-free for now.
 - The extraction service is isolated so an OCR fallback can be added later
   without changing the ingest API or queue contract.
+
+---
+
+## ADR-010: Variable-dimension embeddings use an unconstrained `vector` column with per-dimension partial HNSW indexes
+
+- **Date:** 2026-12-21
+- **Status:** Accepted
+- **Supersedes:** ADR-004 (physical storage decision only)
+
+### Context
+
+Embedding configuration belongs to an index and is immutable after creation
+(ADR-006): `indexes.embedding_model` and `indexes.embedding_dimensions` are the
+source of truth, and every document/chunk in an index is embedded with that
+model and dimension. The OpenAI `text-embedding-3-small` model supports
+`256`, `512`, `1024`, and `1536` dimensions, so different indexes may
+legitimately store vectors of different lengths.
+
+pgvector has a physical constraint: a `vector(N)` column has a fixed dimension,
+and an HNSW index requires a fixed dimension. A single `chunks` table cannot use
+one typed `vector(N)` column for indexes with different dimensions. The design
+must therefore choose between:
+
+- one unconstrained `vector` column with per-dimension indexes;
+- separate tables/columns per dimension; or
+- forcing every index to one dimension.
+
+ADR-004 chose a single fixed dimension and a typed `vector(N)` column. That no
+longer matches the product: the API allows per-index dimensions, and the
+embedding model exposes several supported sizes. This ADR records the physical
+storage decision for the current variable-dimension model.
+
+### Decision
+
+1. **`chunks.embedding` is an unconstrained `vector` column.** It stores the
+   vector exactly as returned by the provider, with no padding or truncation.
+2. **`chunks.embedding_dimensions` is a denormalized integer copied from the
+   owning index at write time.** It is **not** configuration and is not the
+   source of truth; `indexes.embedding_dimensions` remains authoritative. The
+   worker validates that the two match before inserting chunks. The column
+   exists because a pgvector partial index predicate must reference a column on
+   the same table; it cannot join to `indexes`.
+3. **A check constraint enforces vector length consistency:**
+   `CHECK (vector_dims(embedding) = embedding_dimensions)`.
+4. **One partial HNSW index per supported dimension**, using cosine distance:
+   ```sql
+   CREATE INDEX chunks_embedding_256_hnsw
+   ON chunks USING hnsw ((embedding::vector(256)) vector_cosine_ops)
+   WHERE embedding_dimensions = 256;
+
+   CREATE INDEX chunks_embedding_512_hnsw
+   ON chunks USING hnsw ((embedding::vector(512)) vector_cosine_ops)
+   WHERE embedding_dimensions = 512;
+
+   CREATE INDEX chunks_embedding_1024_hnsw
+   ON chunks USING hnsw ((embedding::vector(1024)) vector_cosine_ops)
+   WHERE embedding_dimensions = 1024;
+
+   CREATE INDEX chunks_embedding_1536_hnsw
+   ON chunks USING hnsw ((embedding::vector(1536)) vector_cosine_ops)
+   WHERE embedding_dimensions = 1536;
+   ```
+   Each index only contains rows for its dimension, so the cast is safe and the
+   index stays compact.
+5. **Retrieval reads the index dimension and repeats the exact cast and
+   predicate.** The dimension is validated against the fixed supported set
+   before it is used to build SQL:
+   ```sql
+   SELECT id, document_id, content, metadata,
+          embedding::vector(1536) <=> :query_vector AS distance
+   FROM chunks
+   WHERE index_id = :index_id
+     AND embedding_dimensions = 1536
+   ORDER BY embedding::vector(1536) <=> :query_vector
+   LIMIT :k;
+   ```
+   Repeating both the cast and the `embedding_dimensions` predicate is required
+   for the planner to use the matching partial HNSW index. Without them, the
+   query falls back to an exact sequential scan.
+6. **Filtered ANN queries use iterative index scans when available.** The
+   partial HNSW index is shared by all indexes with the same dimension. A query
+   filters by `index_id` after HNSW candidate generation, which can reduce
+   recall or return fewer than `k` rows when the target index owns a small
+   share of the indexed rows. pgvector 0.8+ supports iterative index scans to
+   continue scanning until enough filtered rows are found:
+   ```sql
+   SET LOCAL hnsw.iterative_scan = relaxed_order;  -- or strict_order
+   SET LOCAL hnsw.max_scan_tuples = 20000;
+   ```
+   The default is `off`. `relaxed_order` is faster but may return results
+   slightly out of exact distance order; `strict_order` preserves exact
+   distance order while continuing to scan.
+7. **Exact search remains a supported fallback.** If the dimension is not in the
+   indexed set, or the planner cannot use the partial index, the same query
+   without the cast still works using pgvector's exact distance operator; it is
+   slower but correct.
+
+### Alternatives considered
+
+1. **One typed `vector(1536)` column and force every index to 1536 dimensions.**
+   Rejected: it removes a supported product capability (256/512/1024) and would
+   require changing the index API or padding vectors.
+2. **Separate embedding tables per dimension** (for example
+   `chunk_embeddings_1536`). Rejected for the initial implementation: it keeps
+   HNSW simple but adds a join, four parallel tables, and dimension-dependent
+   application code. It remains a viable migration if dimensions or embedding
+   models multiply.
+3. **Generated `vector(N)` columns per dimension**, populated only when
+   `vector_dims(embedding) = N`, with an HNSW index on each generated column.
+   Rejected: it works, but stores a second copy of every vector and adds a
+   column/index for every supported dimension. The denormalized integer plus
+   partial index achieves the same query behavior with one vector copy.
+4. **Unconstrained `vector` column with no ANN index (exact search only).**
+   Rejected as the default: it is simple and always correct, but scans every
+   chunk in the index and does not meet the intended retrieval latency at scale.
+   It is retained as a fallback.
+5. **Zero-pad all vectors to 1536 dimensions and use one typed column.**
+   Rejected: cosine/L2/inner-product results are preserved by zero padding, but
+   it wastes storage for smaller dimensions and makes the stored vector no
+   longer match the index's declared dimension.
+6. **External vector store.** Deferred: pgvector keeps chunk text, metadata, and
+   vectors transactionally consistent in one database; an external store adds a
+   second system and dual-write/consistency concerns.
+
+### Consequences
+
+- Each chunk stores exactly one vector plus a 4-byte dimension discriminator;
+  no vector duplication and no padding.
+- The `chunks.embedding_dimensions` value must be written from the owning
+  index and kept consistent. The application validates it and the database
+  check constraint rejects mismatched vectors.
+- Adding a new supported dimension requires a migration that adds a partial
+  HNSW index (and a new value in the application's allowed set). Removing a
+  dimension requires dropping its index.
+- The storage cast is lossless for matching rows (`embedding::vector(N)` keeps
+  the same float4 values and dimensions); accuracy loss comes only from HNSW
+  being approximate, not from the unconstrained column.
+- HNSW indexes trade recall for speed. Relevant settings:
+  - `m` (default 16): maximum graph connections per node; higher improves
+    recall but increases memory and build time.
+  - `ef_construction` (default 64): candidate list during build; higher builds
+    a better graph but slows ingestion/index creation.
+  - `hnsw.ef_search` (default 40): candidate list at query time; higher improves
+    recall but increases query latency. Tune per workload.
+  - `hnsw.iterative_scan` (default `off`): enables continued scanning when a
+    post-index filter such as `index_id` removes candidates; use
+    `relaxed_order` or `strict_order` for selective filters.
+  - `hnsw.max_scan_tuples` (default 20000): bounds the iterative scan work.
+  - Index creation is memory-hungry; size `maintenance_work_mem` accordingly.
+- Filtering by `index_id` happens after HNSW candidate generation; with many
+  indexes sharing one dimension, a selective index can return fewer than `k`
+  rows unless iterative scanning is enabled. Partitioning by `index_id` or
+  moving to a dedicated vector store removes this post-filter issue at scale.
+- HNSW on `vector` supports up to 2,000 dimensions in pgvector; the largest
+  supported dimension here is 1,536, so no `halfvec` cast is needed.
+- Retrieval SQL must be built from the validated index dimension; never
+  interpolate an unvalidated client-supplied dimension into the cast.
+- ADR-004 is superseded for physical storage. ADR-006's immutability rule still
+  applies: changing an index's model or dimension means creating a new index
+  and re-embedding, not altering chunks in place.
+- At larger scale, partition `chunks` by `index_id` or dimension, tune HNSW, or
+  move vectors to a dedicated store while keeping text/metadata in Postgres.
+

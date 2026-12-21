@@ -1,123 +1,76 @@
-"""Generate text embeddings with Amazon Bedrock.
+"""Generate text embeddings with OpenAI.
 
 Each index stores its embedding model and output dimensions, so the worker
-embeds chunks with the same model/dimensions used for retrieval. Only Amazon
-Titan Text Embeddings V2 is supported. Bedrock's ``InvokeModel`` API is
-synchronous, so the public async wrapper runs the blocking calls in a worker
-thread.
+embeds chunks with the same model/dimensions used for retrieval. OpenAI's
+embeddings API is synchronous, so the public async wrapper runs the blocking
+calls in a worker thread.
 """
 
 import asyncio
-import json
 from functools import lru_cache
 from typing import Any
 
-import boto3
-from botocore.exceptions import (
-    BotoCoreError,
-    ClientError,
-    NoCredentialsError,
-    NoRegionError,
-    PartialCredentialsError,
+from openai import (
+    APIConnectionError,
+    APIError,
+    AuthenticationError,
+    BadRequestError,
+    OpenAI,
+    PermissionDeniedError,
+    RateLimitError,
 )
 
-from app.core.config import settings
+from app.core.config import VALID_EMBEDDING_MODELS, settings
 from app.core.exceptions import EmbeddingConfigurationError, EmbeddingError
 
-TITAN_MODEL_PREFIX = "amazon.titan-embed"
+# Keep individual requests small enough to stay well within OpenAI's limits.
+DEFAULT_OPENAI_BATCH_SIZE = 128
 
 
 @lru_cache(maxsize=1)
-def _get_client():
-    """Create and cache a Bedrock Runtime client from settings or AWS chain."""
-    kwargs: dict[str, str] = {}
+def _get_client() -> OpenAI:
+    """Create and cache an OpenAI client from settings."""
+    api_key = (
+        settings.openai_api_key.get_secret_value().strip()
+        if settings.openai_api_key
+        else ""
+    )
+    if not api_key:
+        raise EmbeddingConfigurationError(
+            "OPENAI_API_KEY is not configured."
+        )
+
+    kwargs: dict[str, Any] = {"api_key": api_key}
+    base_url = (settings.openai_base_url or "").strip()
+    if base_url:
+        kwargs["base_url"] = base_url
+    if settings.openai_timeout_seconds:
+        kwargs["timeout"] = settings.openai_timeout_seconds
+
     try:
-        region = (settings.aws_region or "").strip()
-        if region:
-            kwargs["region_name"] = region
-
-        access_key_id = (settings.aws_access_key_id or "").strip()
-        secret_access_key = (
-            settings.aws_secret_access_key.get_secret_value().strip()
-            if settings.aws_secret_access_key
-            else ""
-        )
-        session_token = (
-            settings.aws_session_token.get_secret_value().strip()
-            if settings.aws_session_token
-            else ""
-        )
-
-        if access_key_id or secret_access_key:
-            if not (access_key_id and secret_access_key):
-                raise EmbeddingConfigurationError(
-                    "Both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be "
-                    "set together."
-                )
-            kwargs["aws_access_key_id"] = access_key_id
-            kwargs["aws_secret_access_key"] = secret_access_key
-            if session_token:
-                kwargs["aws_session_token"] = session_token
-
-        return boto3.client("bedrock-runtime", **kwargs)
-    except EmbeddingConfigurationError:
-        raise
+        return OpenAI(**kwargs)
     except Exception as exc:
         raise EmbeddingConfigurationError(
-            "Failed to initialize the AWS Bedrock Runtime client; check your "
-            "AWS credentials and settings."
+            "Failed to initialize the OpenAI client; check your settings."
         ) from exc
 
 
-def _read_response_body(response: dict[str, Any]) -> dict[str, Any]:
-    """Decode the JSON body of a Bedrock ``invoke_model`` response."""
-    body = response["body"]
-    try:
-        return json.loads(body.read())
-    finally:
-        body.close()
-
-
-def _invoke_model(
-    client: Any,
-    *,
-    model: str,
-    body: dict[str, Any],
-) -> dict[str, Any]:
-    """Call Bedrock ``invoke_model`` and return the decoded response body."""
-    response = client.invoke_model(
-        modelId=model,
-        body=json.dumps(body),
-        accept="application/json",
-        contentType="application/json",
-    )
-    return _read_response_body(response)
-
-
-def _embed_titan_sync(
+def _embed_batch_sync(
     client: Any,
     *,
     model: str,
     dimensions: int,
     texts: list[str],
 ) -> list[list[float]]:
-    """Embed texts one by one with an Amazon Titan model.
-
-    Titan Text Embeddings V2 accepts a single ``inputText`` per request.
-    """
-    vectors: list[list[float]] = []
-    for text in texts:
-        payload = _invoke_model(
-            client,
-            model=model,
-            body={
-                "inputText": text,
-                "dimensions": dimensions,
-                "normalize": True,
-            },
-        )
-        vectors.append(payload["embedding"])
-    return vectors
+    """Embed one batch of texts and return vectors in input order."""
+    response = client.embeddings.create(
+        model=model,
+        input=texts,
+        dimensions=dimensions,
+        encoding_format="float",
+    )
+    ordered = sorted(response.data, key=lambda item: item.index)
+    return [item.embedding for item in ordered]
 
 
 def _validate_vectors(
@@ -146,7 +99,7 @@ def embed_texts_sync(
     model: str,
     dimensions: int,
 ) -> list[list[float]]:
-    """Embed a list of texts synchronously using Amazon Titan on Bedrock.
+    """Embed a list of texts synchronously using OpenAI.
 
     Raises:
         EmbeddingConfigurationError: If settings, model, or dimensions are
@@ -159,48 +112,65 @@ def embed_texts_sync(
         raise EmbeddingConfigurationError(
             "Embedding dimensions must be a positive integer."
         )
-    if TITAN_MODEL_PREFIX not in model:
+
+    valid_dimensions = VALID_EMBEDDING_MODELS.get(model)
+    if valid_dimensions is None:
         raise EmbeddingConfigurationError(
-            f"Unsupported embedding model: {model}. Only Amazon Titan Text "
-            "Embeddings V2 is supported."
+            f"Unsupported embedding model: {model}."
+        )
+    if dimensions not in valid_dimensions:
+        raise EmbeddingConfigurationError(
+            f"Invalid embedding dimensions {dimensions} for model {model}."
         )
 
     client = _get_client()
+    batch_size = settings.openai_max_batch_size or DEFAULT_OPENAI_BATCH_SIZE
+    vectors: list[list[float]] = []
     try:
-        vectors = _embed_titan_sync(
-            client,
-            model=model,
-            dimensions=dimensions,
-            texts=texts,
-        )
+        for start in range(0, len(texts), batch_size):
+            vectors.extend(
+                _embed_batch_sync(
+                    client,
+                    model=model,
+                    dimensions=dimensions,
+                    texts=texts[start : start + batch_size],
+                )
+            )
     except (EmbeddingConfigurationError, EmbeddingError):
         raise
-    except (
-        NoCredentialsError,
-        PartialCredentialsError,
-        NoRegionError,
-    ) as exc:
+    except (AuthenticationError, PermissionDeniedError) as exc:
         raise EmbeddingConfigurationError(
-            "AWS credentials or region are not configured for Bedrock."
+            "OpenAI rejected the API key; check OPENAI_API_KEY."
         ) from exc
-    except ClientError as exc:
-        error = exc.response.get("Error", {})
-        code = error.get("Code") or "ClientError"
-        message = (error.get("Message") or str(exc)).strip()
+    except RateLimitError as exc:
+        code = getattr(exc, "code", None)
+        message = (getattr(exc, "message", None) or str(exc)).strip()
+        if code in {"insufficient_quota", "credit_balance_exhausted"} or (
+            "no credits" in message.lower()
+        ):
+            raise EmbeddingError(
+                "OpenAI account has no credits remaining; add credits at "
+                "https://platform.openai.com/settings/organization/billing/. "
+                f"({message})"
+            ) from exc
         raise EmbeddingError(
-            f"Failed to generate embeddings with AWS Bedrock "
-            f"({code}: {message})."
+            f"OpenAI rate limit exceeded while generating embeddings: {message}"
         ) from exc
-    except (
-        BotoCoreError,
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        json.JSONDecodeError,
-    ) as exc:
+    except APIConnectionError as exc:
         raise EmbeddingError(
-            "Failed to generate embeddings with AWS Bedrock."
+            "Could not reach OpenAI while generating embeddings."
+        ) from exc
+    except BadRequestError as exc:
+        raise EmbeddingError(
+            f"OpenAI rejected the embedding request: {exc}"
+        ) from exc
+    except APIError as exc:
+        raise EmbeddingError(
+            f"OpenAI embedding request failed: {exc}"
+        ) from exc
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise EmbeddingError(
+            "Failed to generate embeddings with OpenAI."
         ) from exc
 
     _validate_vectors(

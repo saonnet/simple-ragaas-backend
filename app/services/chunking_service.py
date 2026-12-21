@@ -56,8 +56,8 @@ class ChunkingResult:
     chunk_overlap: int
 
 
-class _BedrockEmbeddings(BaseEmbeddings):
-    """Chonkie embedding adapter backed by the index's Bedrock model."""
+class _IndexEmbeddings(BaseEmbeddings):
+    """Chonkie embedding adapter backed by the index's embedding model."""
 
     def __init__(self, *, model: str, dimensions: int) -> None:
         super().__init__()
@@ -238,7 +238,7 @@ def chunk_document(
                 "Semantic chunking requires the index embedding model and "
                 "dimensions."
             )
-        embeddings = _BedrockEmbeddings(
+        embeddings = _IndexEmbeddings(
             model=embedding_model,
             dimensions=embedding_dimensions,
         )

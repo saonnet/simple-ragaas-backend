@@ -61,6 +61,10 @@ class DocumentChunkingError(AppError):
     """Raised when splitting extracted text into chunks fails."""
 
 
+class ChunkPersistenceError(AppError):
+    """Raised when persisting chunks or marking a document indexed fails."""
+
+
 class EmbeddingConfigurationError(AppError):
     """Raised when the embedding provider is not configured or unsupported."""
 

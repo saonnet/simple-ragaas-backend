@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +15,7 @@ from app.core.exceptions import (
     DocumentLimitExceededError,
     DocumentNotFoundError,
 )
+from app.models.chunk import Chunk
 from app.models.document import Document
 from app.models.index import Index
 
@@ -38,6 +39,7 @@ class ProcessingClaim:
         "not_found",
     ]
     document_id: uuid.UUID
+    index_id: uuid.UUID | None = None
     attempts: int | None = None
     filename: str | None = None
     s3_uri: str | None = None
@@ -197,6 +199,7 @@ async def mark_document_processing(
         processing_config = (
             await db.execute(
                 select(
+                    Document.index_id,
                     Document.chunking_configuration,
                     Index.embedding_model,
                     Index.embedding_dimensions,
@@ -206,14 +209,20 @@ async def mark_document_processing(
             )
         ).first()
         await db.commit()
-        chunking_configuration, embedding_model, embedding_dimensions = (
+        (
+            index_id,
+            chunking_configuration,
+            embedding_model,
+            embedding_dimensions,
+        ) = (
             processing_config
             if processing_config is not None
-            else (None, None, None)
+            else (None, None, None, None)
         )
         return ProcessingClaim(
             outcome="processing",
             document_id=document_id,
+            index_id=index_id,
             attempts=attempts,
             filename=filename,
             s3_uri=s3_uri,
@@ -279,6 +288,10 @@ async def record_document_failure(
         .returning(Document.status, Document.attempts)
     )
     row = result.first()
+    if row is not None:
+        await db.execute(
+            delete(Chunk).where(Chunk.document_id == document_id)
+        )
     await db.commit()
     if row is None:
         return ProcessingFailure(

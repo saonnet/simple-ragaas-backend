@@ -438,7 +438,7 @@ Work in phases; each phase leaves the repo deployable and testable.
 - [ ] Terraform + CI/CD + Cloud Run jobs for migrations/backfills.
 
 ### Phase 5 — Retrieval & answer API (next feature)
-- [ ] `POST /query` (or `/retrieve`): embed query with index's model, top-k
+- [ ] `POST /retrieve`: embed query with index's model, top-k
       pgvector search filtered by index, return chunks + metadata/citations.
 - [ ] Optional hybrid (BM25/tsvector + vector) and rerank.
 - [ ] Answer generation (Vertex AI Gemini) with grounded prompt, citations,

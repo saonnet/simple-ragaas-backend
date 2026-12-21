@@ -366,4 +366,163 @@ List various chunking methods
 
 https://medium.com/data-science-collective/the-ultimate-text-chunking-toolkit-15-methods-with-python-code-9ef9d8f6a898
 
+---
+
+## ANN and HNSW for pgvector
+
+### Question
+
+What is ANN, how does HNSW work, and how is it used for the `chunks` table
+with pgvector?
+
+### Answer
+
+**ANN (Approximate Nearest Neighbor)** is a class of index/search techniques
+for finding vectors that are close to a query vector without comparing the
+query against every stored vector.
+
+- **Exact nearest neighbor** scans every row and computes the distance to the
+  query. It is guaranteed to return the true nearest neighbors, but cost grows
+  linearly with the number of chunks.
+- **ANN** uses a specialized index to find *likely* nearest neighbors much
+  faster. It trades a small amount of **recall** (how often the true nearest
+  neighbors are found) for a large latency improvement.
+
+For RAG, ANN is the normal choice because retrieval latency matters and
+near-neighbor results are usually good enough.
+
+### HNSW
+
+**HNSW** stands for **Hierarchical Navigable Small World**. It is a
+graph-based ANN index. Think of it as a multi-layer map:
+
+```text
+Layer 2:  A -------- F ---------------- Z      (sparse, long jumps)
+Layer 1:  A --- C --- F --- J --- M --- Z      (medium jumps)
+Layer 0:  A - B - C - D - E - F - G ... - Z    (all vectors, local links)
+```
+
+- Every vector is a node in the graph.
+- Higher layers are sparse and contain long-range links.
+- The bottom layer contains all vectors and links each node to nearby vectors.
+- **Search** starts at an entry point in the top layer, greedily moves to the
+  neighbor closest to the query, drops to the next layer, and repeats. At the
+  bottom layer it explores a candidate set of size `ef_search` and returns the
+  closest `k`.
+- **Build** inserts nodes into layers and connects each node to nearby nodes.
+  The graph is updated as new chunks are inserted.
+
+HNSW is approximate: it can miss the true nearest neighbor, but it usually
+finds a very good one while touching only a small fraction of the table.
+
+### pgvector settings
+
+| Setting | Default | Effect |
+| --- | ---: | --- |
+| `m` | 16 | Maximum graph connections per node per layer. Higher = better recall, more memory, slower build. |
+| `ef_construction` | 64 | Candidate list size while building the index. Higher = better graph quality, slower build. |
+| `hnsw.ef_search` | 40 | Candidate list size at query time. Higher = better recall, slower query. |
+
+Example tuning at query time:
+
+```sql
+SET LOCAL hnsw.ef_search = 100;
+```
+
+`vector_cosine_ops` makes HNSW use cosine distance (`<=>`). Cosine distance is
+`1 - cosine similarity`, so a smaller distance means a more similar vector.
+
+**HNSW vs IVFFlat:**
+
+- **HNSW:** better recall/latency, no training step, but more memory and slower
+  index build. Good default for this project.
+- **IVFFlat:** faster to build and uses less memory, but needs representative
+  training data and often has lower recall. Not ideal while data is still
+  small/changing.
+
+pgvector HNSW on `vector` supports up to **2,000 dimensions**. The largest
+dimension supported by this project is **1,536**, so no `halfvec` cast is
+needed. Index creation can be memory-hungry, so `maintenance_work_mem` matters.
+
+### How the chunks table handles dimensions
+
+The embedding model and dimension are stored on the index and are immutable
+after creation (ADR-006). Every chunk in an index uses that index's model and
+dimension. Because pgvector `vector(N)` columns and HNSW indexes need a fixed
+dimension, ADR-010 uses:
+
+- `chunks.embedding vector` — an unconstrained vector column, so indexes can
+  use 256, 512, 1024, or 1536 dimensions without padding.
+- `chunks.embedding_dimensions` — a small denormalized integer copied from the
+  owning index. It is not the source of truth; it exists because a partial
+  index predicate must reference a column on the same table. A check
+  constraint enforces `vector_dims(embedding) = embedding_dimensions`.
+- One partial HNSW index per supported dimension:
+
+```sql
+CREATE INDEX chunks_embedding_1536_hnsw
+ON chunks USING hnsw ((embedding::vector(1536)) vector_cosine_ops)
+WHERE embedding_dimensions = 1536;
+```
+
+- Retrieval reads the index dimension and repeats the exact cast and
+  predicate so the planner can use the matching partial index:
+
+```sql
+SELECT id, document_id, content, metadata,
+       embedding::vector(1536) <=> :query_vector AS distance
+FROM chunks
+WHERE index_id = :index_id
+  AND embedding_dimensions = 1536
+ORDER BY embedding::vector(1536) <=> :query_vector
+LIMIT :k;
+```
+
+Without the matching cast and `embedding_dimensions` predicate, Postgres falls
+back to an exact sequential scan. Exact search is still correct, just slower.
+
+### Why ANN works on an unconstrained column
+
+pgvector cannot create an HNSW index directly on an unconstrained `vector`
+column; it needs a fixed dimension. The partial index solves this by indexing
+the fixed-dimension expression `embedding::vector(N)` and restricting the index
+to rows where `embedding_dimensions = N`:
+
+```sql
+CREATE INDEX chunks_embedding_1536_hnsw
+ON chunks USING hnsw ((embedding::vector(1536)) vector_cosine_ops)
+WHERE embedding_dimensions = 1536;
+```
+
+For matching rows the cast is lossless: same float4 values and same dimensions,
+with no padding, truncation, or quantization. The check constraint
+`vector_dims(embedding) = embedding_dimensions` prevents mismatched rows from
+existing, and the partial predicate keeps other dimensions out of the index.
+
+### Accuracy and filtered queries
+
+- **HNSW approximation:** HNSW can miss the true nearest neighbor. Recall is
+  tuned with `m`, `ef_construction`, and query-time `hnsw.ef_search`.
+- **Fallback is exact:** if the query does not repeat the exact cast and
+  predicate, Postgres uses an exact sequential scan — slower, but not less
+  accurate.
+- **`index_id` post-filtering:** chunks from many indexes share one
+  per-dimension partial HNSW index. A query filters by `index_id` after HNSW
+  candidate generation; if the target index owns a small share of rows, the
+  scan can return fewer than `k` results or lower recall. pgvector 0.8+
+  supports iterative index scans:
+  ```sql
+  SET LOCAL hnsw.iterative_scan = relaxed_order;  -- or strict_order
+  SET LOCAL hnsw.max_scan_tuples = 20000;
+  ```
+  `relaxed_order` is faster but may return results slightly out of exact
+  distance order; `strict_order` preserves exact distance order while
+  continuing to scan. The default is `off`.
+- At larger scale, partitioning by `index_id`/dimension or using a dedicated
+  vector store removes the post-filter concern.
+
+See [ADR-010](adr.md#adr-010-variable-dimension-embeddings-use-an-unconstrained-vector-column-with-per-dimension-partial-hnsw-indexes)
+for the full decision and alternatives considered.
+
+
 

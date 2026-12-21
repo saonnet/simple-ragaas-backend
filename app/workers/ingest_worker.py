@@ -2,9 +2,8 @@
 
 The worker consumes ingestion messages, marks the document processing,
 downloads the stored object from S3, extracts normalized text, splits it using
-the document's chunking configuration, and embeds each chunk with the index's
-embedding model. Persisting chunks/vectors is intentionally not implemented
-yet; chunks and embeddings are logged.
+the document's chunking configuration, embeds each chunk with the index's
+embedding model, and persists the chunks and vectors.
 """
 
 import asyncio
@@ -27,6 +26,7 @@ from app.core.exceptions import (
 from app.db.session import async_session_factory
 from app.schemas.ingest import ChunkingConfiguration
 from app.services import (
+    chunk_service,
     chunking_service,
     document_service,
     embedding_service,
@@ -342,6 +342,35 @@ async def process_message(message: dict[str, Any]) -> None:
         result=chunk_result,
         vectors=vectors,
         message_id=message_id,
+    )
+
+    try:
+        if claim.index_id is None:
+            raise DocumentChunkingError("Document index reference is missing.")
+        async with async_session_factory() as db:
+            persisted_chunks = await chunk_service.persist_chunks_and_mark_indexed(
+                db,
+                document_id=claim.document_id,
+                index_id=claim.index_id,
+                embedding_dimensions=claim.embedding_dimensions,
+                result=chunk_result,
+                vectors=vectors,
+            )
+    except Exception as exc:
+        await _handle_processing_failure(
+            document_id=claim.document_id,
+            message_id=message_id,
+            receipt_handle=receipt_handle,
+            exc=exc,
+        )
+        return
+
+    logger.info(
+        "Persisted chunks and marked document indexed document_id=%s "
+        "chunks=%d message_id=%s",
+        claim.document_id,
+        persisted_chunks,
+        message_id,
     )
     await _acknowledge(receipt_handle, message_id)
 
